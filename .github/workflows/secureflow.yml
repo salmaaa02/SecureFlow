@@ -111,7 +111,7 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
       - name: terraform fmt / validate
         working-directory: terraform
         run: |
