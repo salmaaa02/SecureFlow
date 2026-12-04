@@ -74,7 +74,7 @@ jobs:
         with:
           sarif_file: reports/semgrep.sarif
           category: semgrep
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: semgrep-report
@@ -96,7 +96,7 @@ jobs:
           mkdir -p reports
           pytest --cov=app --cov-report=term --cov-report=xml:reports/coverage.xml \
                  --cov-fail-under=90 --junitxml=reports/junit.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: test-reports
@@ -136,7 +136,7 @@ jobs:
         with:
           sarif_file: reports/checkov.sarif
           category: checkov
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: checkov-report
@@ -158,7 +158,7 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src "$TRIVY_IMAGE" fs \
             --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
             --ignorefile .trivyignore --exit-code 1 /src
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: trivy-fs-report
@@ -223,12 +223,12 @@ jobs:
 
       - name: Save image for the deploy job
         run: docker save secureflow:local -o secureflow-image.tar
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: secureflow-image
           path: secureflow-image.tar
           retention-days: 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: supply-chain-reports
@@ -342,7 +342,7 @@ jobs:
         if: always()
         run: |
           [ -f reports/zap/zap-report.md ] && cat reports/zap/zap-report.md >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: dast-report
