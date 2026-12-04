@@ -1,0 +1,15 @@
+# Gitleaks configuration: default ruleset + project allowlist.
+title = "SecureFlow gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Obvious test fixtures and placeholders, never real credentials"
+paths = [
+  '''tests/.*''',
+  '''terraform/terraform\.tfvars\.example''',
+]
+regexes = [
+  '''test-token-not-a-secret''',
+]

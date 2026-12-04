@@ -1,0 +1,101 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: secureflow-api
+  namespace: secureflow
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: secureflow-api
+  namespace: secureflow
+  labels:
+    app.kubernetes.io/name: secureflow-api
+  annotations:
+    # Documented, justified exceptions (reviewed like code):
+    checkov.io/skip1: CKV_K8S_43=CI deploys a locally built image loaded into kind, which has no registry digest. In a real cluster the image is referenced by digest and verified by Kyverno (policies/kyverno/verify-image-signature.yaml).
+    checkov.io/skip2: CKV_K8S_15=imagePullPolicy IfNotPresent is required for images side-loaded into kind. Use Always with a digest in a real cluster.
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: secureflow-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: secureflow-api
+    spec:
+      serviceAccountName: secureflow-api
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: secureflow:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: API_TOKEN_FILE
+              value: /var/run/secrets/secureflow/token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: api-token
+              mountPath: /var/run/secrets/secureflow
+              readOnly: true
+      volumes:
+        - name: api-token
+          secret:
+            secretName: secureflow-api-token
+            defaultMode: 0400
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: secureflow-api
+  namespace: secureflow
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: secureflow-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

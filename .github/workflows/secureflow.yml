@@ -1,0 +1,390 @@
+name: SecureFlow DevSecOps Pipeline
+
+# Security gates, in order:
+#   1. Secrets (Gitleaks)      2. SAST (Semgrep)        3. Unit tests
+#   4. IaC (Checkov, tf validate)  5. SCA (Trivy fs)
+#   6. Build -> image scan (Trivy) -> SBOM (Syft) -> sign + attest (Cosign, main only)
+#   7. Deploy to ephemeral kind cluster guarded by Kyverno -> DAST (OWASP ZAP)
+# Any HIGH/CRITICAL finding stops the pipeline before the image is published.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Scanner versions are pinned on purpose: in March 2026 the Trivy GitHub Action
+  # tags were hijacked (CVE-2026-33634). Pinning + digests limit that blast radius.
+  TRIVY_IMAGE: aquasec/trivy:0.71.0
+  ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
+  KYVERNO_CHART_VERSION: 3.7.0
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  # ------------------------------------------------------------------ 1
+  secrets-scan:
+    name: "1 · Secrets detection (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scan the full history, not only the last commit
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: true
+          GITLEAKS_ENABLE_SUMMARY: true
+
+  # ------------------------------------------------------------------ 2
+  sast:
+    name: "2 · SAST (Semgrep)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+      - name: Full report (all severities)
+        run: |
+          mkdir -p reports
+          semgrep scan \
+            --config p/python --config p/owasp-top-ten --config p/secrets \
+            --config .semgrep/ \
+            --metrics off \
+            --sarif --output reports/semgrep.sarif
+      - name: Gate - fail on ERROR severity findings
+        run: |
+          semgrep scan \
+            --config p/python --config p/owasp-top-ten --config p/secrets \
+            --config .semgrep/ \
+            --metrics off --severity ERROR --error
+      - name: Publish to GitHub Security tab
+        if: always() && github.event_name == 'push'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: reports/semgrep.sarif
+          category: semgrep
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: semgrep-report
+          path: reports/semgrep.sarif
+
+  # ------------------------------------------------------------------ 3
+  unit-tests:
+    name: "3 · Unit tests"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: |
+          mkdir -p reports
+          pytest --cov=app --cov-report=term --cov-report=xml:reports/coverage.xml \
+                 --cov-fail-under=90 --junitxml=reports/junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: reports/
+
+  # ------------------------------------------------------------------ 4
+  iac-scan:
+    name: "4 · IaC & config scan (Checkov + Terraform)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: terraform fmt / validate
+        working-directory: terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install checkov
+      - name: Checkov (Terraform, Kubernetes, Dockerfile, GitHub Actions)
+        run: |
+          mkdir -p reports
+          checkov -d . \
+            --framework terraform kubernetes dockerfile github_actions \
+            --skip-path k8s/tests \
+            --compact \
+            -o cli -o sarif --output-file-path console,reports/checkov.sarif
+      - name: Publish to GitHub Security tab
+        if: always() && github.event_name == 'push'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: reports/checkov.sarif
+          category: checkov
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checkov-report
+          path: reports/checkov.sarif
+
+  # ------------------------------------------------------------------ 5
+  sca:
+    name: "5 · Dependency scan (Trivy fs)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Report
+        run: |
+          mkdir -p reports
+          docker run --rm -v "$PWD:/src" -w /src "$TRIVY_IMAGE" fs \
+            --scanners vuln,license --format json --output reports/trivy-fs.json /src
+      - name: Gate - HIGH/CRITICAL with an available fix
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "$TRIVY_IMAGE" fs \
+            --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile .trivyignore --exit-code 1 /src
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-fs-report
+          path: reports/trivy-fs.json
+
+  # ------------------------------------------------------------------ 6
+  build-and-supply-chain:
+    name: "6 · Build, image scan, SBOM, sign"
+    needs: [secrets-scan, sast, unit-tests, iac-scan, sca]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # push to GHCR
+      id-token: write   # keyless Cosign signing via GitHub OIDC
+      security-events: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image (not pushed yet)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: secureflow:local
+          build-args: APP_VERSION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Image scan - report
+        run: |
+          mkdir -p reports
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD:/src" -w /src "$TRIVY_IMAGE" image \
+            --format sarif --output reports/trivy-image.sarif secureflow:local
+      - name: Image scan - gate (HIGH/CRITICAL fixable)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD:/src" -w /src "$TRIVY_IMAGE" image \
+            --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile .trivyignore --exit-code 1 secureflow:local
+      - name: Publish image scan to GitHub Security tab
+        if: always() && github.event_name == 'push'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: reports/trivy-image.sarif
+          category: trivy-image
+
+      - name: Generate SBOM (Syft, SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          image: secureflow:local
+          format: spdx-json
+          output-file: reports/sbom.spdx.json
+          upload-artifact: false
+      - name: SBOM metrics
+        run: |
+          echo "### SBOM" >> "$GITHUB_STEP_SUMMARY"
+          echo "Components inventoried: $(jq '.packages | length' reports/sbom.spdx.json)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save image for the deploy job
+        run: docker save secureflow:local -o secureflow-image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: secureflow-image
+          path: secureflow-image.tar
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supply-chain-reports
+          path: reports/
+
+      # ---- Publication: only for main, only after every gate passed ----
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push image
+        id: publish
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag secureflow:local "$repo:${GITHUB_SHA}"
+          docker push "$repo:${GITHUB_SHA}"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$repo:${GITHUB_SHA}")
+          echo "image=$digest" >> "$GITHUB_OUTPUT"
+          echo "Published: \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: sigstore/cosign-installer@v3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Sign image and attach SBOM attestation (keyless)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          IMAGE: ${{ steps.publish.outputs.image }}
+        run: |
+          cosign sign --yes "$IMAGE"
+          cosign attest --yes --type spdxjson --predicate reports/sbom.spdx.json "$IMAGE"
+      - name: Verify signature (what a cluster admission controller would do)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          IMAGE: ${{ steps.publish.outputs.image }}
+        run: |
+          cosign verify "$IMAGE" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/secureflow.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "Signature verified for $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------ 7
+  deploy-and-dast:
+    name: "7 · Policy-guarded deploy (Kyverno) + DAST (ZAP)"
+    needs: build-and-supply-chain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: secureflow-image
+      - name: Create ephemeral Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: secureflow
+
+      - name: Install Kyverno
+        run: |
+          helm repo add kyverno https://kyverno.github.io/kyverno/
+          helm repo update
+          helm install kyverno kyverno/kyverno -n kyverno --create-namespace \
+            --version "$KYVERNO_CHART_VERSION" --wait --timeout 5m
+      - name: Apply admission policies
+        run: |
+          kubectl apply -f policies/kyverno/
+          kubectl wait --for=condition=Ready clusterpolicy --all --timeout=120s
+          kubectl get clusterpolicy
+
+      - name: Prove enforcement - a non-compliant pod MUST be rejected
+        run: |
+          kubectl create namespace policy-test
+          if kubectl apply -f k8s/tests/non-compliant-pod.yaml 2> rejection.log; then
+            echo "::error::Insecure pod was admitted - policies are not enforced"
+            exit 1
+          fi
+          echo "Rejected as expected:"; cat rejection.log
+          {
+            echo "### Kyverno enforcement test"
+            echo '```'; cat rejection.log; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy SecureFlow API
+        run: |
+          docker load -i secureflow-image.tar
+          kind load docker-image secureflow:local --name secureflow
+          kubectl apply -f k8s/namespace.yaml
+          kubectl -n secureflow create secret generic secureflow-api-token \
+            --from-literal=token="$(openssl rand -hex 24)"
+          kubectl apply -f k8s/deployment.yaml -f k8s/networkpolicy.yaml
+          kubectl -n secureflow rollout status deployment/secureflow-api --timeout=180s
+
+      - name: Expose service locally
+        run: |
+          kubectl -n secureflow port-forward svc/secureflow-api 8080:80 > /tmp/pf.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/health && exit 0
+            sleep 2
+          done
+          cat /tmp/pf.log; exit 1
+
+      - name: DAST - OWASP ZAP baseline scan
+        run: |
+          mkdir -p reports/zap
+          cp .zap/rules.tsv reports/zap/
+          chmod -R 777 reports/zap
+          docker run --rm --network host -v "$PWD/reports/zap:/zap/wrk:rw" "$ZAP_IMAGE" \
+            zap-baseline.py -t http://127.0.0.1:8080/ -c rules.tsv \
+            -r zap-report.html -J zap-report.json -w zap-report.md -I
+      - name: ZAP summary
+        if: always()
+        run: |
+          [ -f reports/zap/zap-report.md ] && cat reports/zap/zap-report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dast-report
+          path: reports/zap/
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get pods -A
+          kubectl -n secureflow describe pods || true
+          kubectl get policyreport -A || true
+
+  # ------------------------------------------------------------------ summary
+  security-summary:
+    name: Security gate summary
+    if: always()
+    needs: [secrets-scan, sast, unit-tests, iac-scan, sca, build-and-supply-chain, deploy-and-dast]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write summary
+        env:
+          R_SECRETS: ${{ needs.secrets-scan.result }}
+          R_SAST: ${{ needs.sast.result }}
+          R_TESTS: ${{ needs.unit-tests.result }}
+          R_IAC: ${{ needs.iac-scan.result }}
+          R_SCA: ${{ needs.sca.result }}
+          R_BUILD: ${{ needs.build-and-supply-chain.result }}
+          R_DAST: ${{ needs.deploy-and-dast.result }}
+        run: |
+          icon() { case "$1" in success) echo "✅";; skipped) echo "⏭️";; *) echo "❌";; esac; }
+          {
+            echo "## SecureFlow security gates"
+            echo "| Gate | Tool | Result |"
+            echo "|---|---|---|"
+            echo "| Secrets | Gitleaks | $(icon "$R_SECRETS") $R_SECRETS |"
+            echo "| SAST | Semgrep | $(icon "$R_SAST") $R_SAST |"
+            echo "| Unit tests | pytest | $(icon "$R_TESTS") $R_TESTS |"
+            echo "| IaC | Checkov + terraform validate | $(icon "$R_IAC") $R_IAC |"
+            echo "| Dependencies | Trivy fs | $(icon "$R_SCA") $R_SCA |"
+            echo "| Image, SBOM, signature | Trivy, Syft, Cosign | $(icon "$R_BUILD") $R_BUILD |"
+            echo "| Admission + DAST | Kyverno, OWASP ZAP | $(icon "$R_DAST") $R_DAST |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for r in "$R_SECRETS" "$R_SAST" "$R_TESTS" "$R_IAC" "$R_SCA" "$R_BUILD" "$R_DAST"; do
+            [ "$r" = "success" ] || exit 1
+          done

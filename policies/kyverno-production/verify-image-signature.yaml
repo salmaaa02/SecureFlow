@@ -1,0 +1,33 @@
+# Production-only policy (not applied in the CI kind cluster, where the image is
+# side-loaded and has no registry signature).
+# Admits only images from this repository's GHCR namespace that were signed
+# keyless by THIS repository's GitHub Actions workflow on the main branch.
+# Replace <GITHUB_USER> before applying.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-secureflow-image-signature
+  annotations:
+    policies.kyverno.io/title: Verify Cosign signature of SecureFlow images
+    policies.kyverno.io/severity: critical
+spec:
+  webhookTimeoutSeconds: 30
+  rules:
+    - name: verify-cosign-keyless
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      verifyImages:
+        - imageReferences:
+            - "ghcr.io/<GITHUB_USER>/secureflow*"
+          failureAction: Enforce
+          mutateDigest: true
+          verifyDigest: true
+          attestors:
+            - entries:
+                - keyless:
+                    issuer: "https://token.actions.githubusercontent.com"
+                    subject: "https://github.com/<GITHUB_USER>/secureflow/.github/workflows/secureflow.yml@refs/heads/main"
+                    rekor:
+                      url: https://rekor.sigstore.dev

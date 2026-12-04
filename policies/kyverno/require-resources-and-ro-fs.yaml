@@ -1,0 +1,45 @@
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-resources-and-readonly-rootfs
+  annotations:
+    policies.kyverno.io/title: Require resource limits and a read-only root filesystem
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Limits prevent a compromised or buggy pod from starving the node (DoS).
+      A read-only root filesystem prevents an attacker from dropping tools or
+      modifying binaries inside the container.
+spec:
+  background: true
+  rules:
+    - name: require-limits
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      validate:
+        failureAction: Enforce
+        message: "CPU and memory requests and limits are required."
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  requests:
+                    memory: "?*"
+                    cpu: "?*"
+                  limits:
+                    memory: "?*"
+                    cpu: "?*"
+    - name: require-readonly-rootfs
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      validate:
+        failureAction: Enforce
+        message: "securityContext.readOnlyRootFilesystem must be true."
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  readOnlyRootFilesystem: true

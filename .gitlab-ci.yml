@@ -1,0 +1,103 @@
+# SecureFlow - GitLab CI mirror of stages 1-6 of the reference GitHub Actions
+# pipeline (.github/workflows/secureflow.yml). Same tools, same blocking rules.
+# The kind + Kyverno + ZAP stage runs on GitHub Actions only.
+
+stages: [secrets, sast, test, iac, sca, build, supply-chain]
+
+variables:
+  TRIVY_IMAGE: aquasec/trivy:0.71.0
+  IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+gitleaks:
+  stage: secrets
+  image:
+    name: zricethezav/gitleaks:latest
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: 0
+  script:
+    - gitleaks git --redact --report-format sarif --report-path gitleaks.sarif .
+  artifacts:
+    when: always
+    paths: [gitleaks.sarif]
+
+semgrep:
+  stage: sast
+  image: semgrep/semgrep
+  script:
+    - semgrep scan --config p/python --config p/owasp-top-ten --config p/secrets --config .semgrep/ --metrics off --gitlab-sast --output gl-sast-report.json
+    - semgrep scan --config p/python --config p/owasp-top-ten --config p/secrets --config .semgrep/ --metrics off --severity ERROR --error
+  artifacts:
+    when: always
+    reports:
+      sast: gl-sast-report.json
+
+pytest:
+  stage: test
+  image: python:3.13-slim
+  script:
+    - pip install -r requirements-dev.txt
+    - pytest --cov=app --cov-report=xml:coverage.xml --cov-fail-under=90 --junitxml=junit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: junit.xml
+
+checkov:
+  stage: iac
+  image:
+    name: bridgecrew/checkov:latest
+    entrypoint: [""]
+  script:
+    - checkov -d . --framework terraform kubernetes dockerfile --skip-path k8s/tests --compact -o cli -o junitxml --output-file-path console,checkov.xml
+  artifacts:
+    when: always
+    reports:
+      junit: checkov.xml
+
+trivy-fs:
+  stage: sca
+  image:
+    name: $TRIVY_IMAGE
+    entrypoint: [""]
+  script:
+    - trivy fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore --exit-code 1 .
+
+build-scan:
+  stage: build
+  image: docker:27
+  services: [docker:27-dind]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - docker build --build-arg APP_VERSION=$CI_COMMIT_SHA -t $IMAGE .
+    - docker run --rm -v /var/run/docker.sock:/var/run/docker.sock $TRIVY_IMAGE image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 $IMAGE
+    - docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/out" anchore/syft:latest $IMAGE -o spdx-json=/out/sbom.spdx.json
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+        docker push $IMAGE
+        docker inspect --format '{{index .RepoDigests 0}}' $IMAGE > image-digest.txt
+      fi
+  artifacts:
+    paths: [sbom.spdx.json, image-digest.txt]
+
+cosign-sign:
+  stage: supply-chain
+  image: alpine:3.20
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  id_tokens:
+    SIGSTORE_ID_TOKEN:
+      aud: sigstore
+  before_script:
+    - apk add --no-cache cosign
+  script:
+    - cosign login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - cosign sign --yes "$(cat image-digest.txt)"
+    - cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$(cat image-digest.txt)"

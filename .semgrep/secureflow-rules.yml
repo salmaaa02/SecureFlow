@@ -1,0 +1,39 @@
+# Project-specific Semgrep rules, on top of the public rulesets
+# (p/python, p/owasp-top-ten, p/secrets).
+rules:
+  - id: secureflow-non-constant-time-token-compare
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Secret compared with '==' / '!=': the comparison time leaks how many
+      characters match (timing attack). Use secrets.compare_digest().
+    metadata:
+      cwe: "CWE-208: Observable Timing Discrepancy"
+      owasp: "A02:2021 - Cryptographic Failures"
+    patterns:
+      - pattern-either:
+          - pattern: $A == $B
+          - pattern: $A != $B
+      - metavariable-regex:
+          metavariable: $A
+          regex: (?i).*(token|secret|password|api_key|apikey).*
+      - pattern-not: $A == None
+      - pattern-not: $A != None
+
+  - id: secureflow-fastapi-docs-always-on
+    languages: [python]
+    severity: WARNING
+    message: >-
+      FastAPI interactive docs are exposed unconditionally. Gate them behind a
+      configuration flag so production does not publish the full API surface.
+    patterns:
+      - pattern: FastAPI(...)
+      - pattern-not: FastAPI(..., docs_url=$X, ...)
+
+  - id: secureflow-uvicorn-debug-reload
+    languages: [python]
+    severity: ERROR
+    message: "uvicorn reload/debug mode must never be enabled in shipped code."
+    pattern-either:
+      - pattern: uvicorn.run(..., reload=True, ...)
+      - pattern: uvicorn.run(..., debug=True, ...)

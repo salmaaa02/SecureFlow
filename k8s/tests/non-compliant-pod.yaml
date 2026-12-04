@@ -1,0 +1,15 @@
+# Intentionally insecure pod. The pipeline applies it and EXPECTS a rejection:
+# this proves the admission policies are enforced, not just installed.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: insecure-pod
+  namespace: policy-test
+spec:
+  containers:
+    - name: bad
+      image: nginx:latest
+      securityContext:
+        privileged: true
+        allowPrivilegeEscalation: true
+        runAsUser: 0
